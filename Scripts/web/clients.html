@@ -1,0 +1,176 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Client Master — IT Suite</title>
+<link rel="stylesheet" href="/suite.css">
+<link rel="stylesheet" href="/nav.css">
+<style>.filter label{display:flex;flex-direction:column;gap:4px;font:700 10px Arial,sans-serif;color:var(--muted);text-transform:uppercase;letter-spacing:.06em;}</style>
+</head>
+<body>
+<div class="page">
+  <h1>Client Master</h1>
+  <p class="sub">The one client list used by every tool. Inactive clients are not processed. Passwords are hidden unless you tick Show passwords, and are never written into a download.</p>
+  <div class="filter">
+    <input type="search" id="search" placeholder="Search name or PAN">
+    <button class="btn red" id="add">+ Add client</button>
+    <button class="btn" id="import">Import from Excel…</button>
+    <a class="btn" href="/download/client-sample.xlsx" download>⬇ Sample Excel</a>
+    <a class="btn" href="/download/client-list.xlsx" download>⬇ My client list (to update)</a>
+  </div>
+  <div class="filter" id="filters" style="align-items:flex-end">
+    <label>Login status<select data-f="status"></select></label>
+    <label>State<select data-f="state"></select></label>
+    <label>Advance Tax list<select data-f="list"></select></label>
+    <label>PAN type<select data-f="type"></select></label>
+    <label>AIS PDF password<select data-f="aisp"></select></label>
+    <label>Last checked<select data-f="checked"></select></label>
+    <button class="btn small" id="clearFilters">Clear filters</button>
+    <label style="flex-direction:row;align-items:center"><input type="checkbox" id="showPwd"> Show passwords</label>
+  </div>
+  <p class="sub" id="count"></p>
+  <div class="selbar hidden" id="undoBar"><span id="undoText"></span><button class="btn small red" id="undo">↶ Undo</button></div>
+  <div class="selbar hidden" id="bulk"><span id="bulkText"></span>
+    <span><button class="btn small red" id="bulkAdd">＋ Add to Advance Tax list</button>
+      <button class="btn small" id="bulkDrop">Take off the list</button> <button class="link" id="bulkClear">Clear ticks</button></span></div>
+  <table>
+    <thead><tr><th><input type="checkbox" id="checkAll" title="Tick all shown"></th><th>#</th><th>Name</th><th>PAN</th><th>Login status</th><th>Portal password</th><th>AIS PDF password</th><th>Advance tax list</th><th>State</th><th></th></tr></thead>
+    <tbody id="rows"></tbody>
+  </table>
+</div>
+
+<div class="overlay hidden" id="editor">
+  <form class="modal" id="form">
+    <h3 id="eTitle"></h3>
+    <span class="label">Name</span><input type="text" id="eName" required>
+    <span class="label">PAN</span><input type="text" id="ePan" required maxlength="10">
+    <span class="label" id="ePwdLabel"></span><input type="password" id="ePwd" autocomplete="new-password">
+    <span class="label" id="eAispLabel"></span><input type="password" id="eAisp" autocomplete="new-password">
+    <p><label><input type="checkbox" id="eActive"> Active</label> &nbsp; <label><input type="checkbox" id="eAdvance"> On the Advance Tax list</label></p>
+    <div class="actions">
+      <button type="button" class="btn" id="eRemove">Remove client</button>
+      <button type="button" class="btn" id="eCancel">Cancel</button>
+      <button class="btn red">Save</button>
+    </div>
+  </form>
+</div>
+
+<script src="/nav.js"></script>
+<script src="/common.js"></script>
+<script>
+topNav('clients');
+let clients = [], editing = null, shown = [];
+const ticked = new Set();
+
+// The fourth letter of a PAN says what kind of holder it is.
+const PAN_TYPES = {P:'Individual', C:'Company', F:'Firm / LLP', H:'HUF', A:'AOP', T:'Trust', B:'BOI', G:'Government', J:'Artificial juridical', L:'Local authority'};
+const since = c => c.last_run ? Math.floor((Date.now() - new Date(c.last_run.replace(' ', 'T'))) / 864e5) : null;
+const FILTERS = {
+  status: c => c.status || 'Not tried',
+  state: c => c.active ? 'Active' : 'Inactive',
+  list: c => c.advance ? 'On the list' : 'Not on the list',
+  type: c => PAN_TYPES[c.pan[3]] || 'Other',
+  aisp: c => c.has_aisp ? 'Saved' : 'Missing',
+  checked: c => { const d = since(c); return d === null ? 'Never' : d <= 7 ? 'Last 7 days' : d <= 30 ? '8-30 days ago' : 'Over 30 days ago'; },
+};
+const filterBoxes = () => [...document.querySelectorAll('select[data-f]')];
+
+// Each option shows how many clients have that value.
+function fillFilters(){
+  filterBoxes().forEach(box => {
+    const keep = box.value, counts = {};
+    clients.forEach(c => { const v = FILTERS[box.dataset.f](c); counts[v] = (counts[v] || 0) + 1; });
+    if(keep) counts[keep] = counts[keep] || 0;
+    box.innerHTML = '<option value="">All</option>' + Object.keys(counts).sort().map(v => `<option value="${esc(v)}">${esc(v)} (${counts[v]})</option>`).join('');
+    box.value = keep;
+  });
+}
+const tickedShown = () => shown.filter(c => ticked.has(c.pan)).map(c => c.pan);   // hidden rows are never changed
+
+function render(){
+  const q = $('search').value.trim().toLowerCase();
+  fillFilters();
+  shown = clients.filter(c => (!q || `${c.name} ${c.pan}`.toLowerCase().includes(q))
+    && filterBoxes().every(box => !box.value || FILTERS[box.dataset.f](c) === box.value));
+  $('count').textContent = `Showing ${shown.length} of ${clients.length} · ${clients.filter(c => c.active).length} active, ${clients.filter(c => !c.active).length} inactive, ${clients.filter(c => c.advance).length} on the Advance Tax list`;
+  $('rows').innerHTML = shown.map((c,i) => `<tr><td><input type="checkbox" data-tick="${esc(c.pan)}" ${ticked.has(c.pan)?'checked':''}></td><td class="mono">${i+1}</td><td>${esc(c.name)}</td><td><span class="tag">${esc(c.pan)}</span></td>
+    <td>${esc(c.status || 'Not tried')}</td><td style="white-space:nowrap">${secretCell('it', c.pan, 'portal', true)}</td><td style="white-space:nowrap">${secretCell('it', c.pan, 'aisp', c.has_aisp)}</td><td><button class="btn small ${c.advance?'red':''}" data-advance="${esc(c.pan)}">${c.advance?'✓ On list':'＋ Add'}</button></td>
+    <td><button class="btn small ${c.active?'':'dark'}" data-toggle="${esc(c.pan)}">${c.active?'Active':'Inactive'}</button></td>
+    <td style="white-space:nowrap"><button class="btn small" data-edit="${esc(c.pan)}">Edit</button> <button class="btn small" data-remove="${esc(c.pan)}">✕ Remove</button></td></tr>`).join('')
+    || '<tr><td colspan="10" class="empty">No clients.</td></tr>';
+  const picked = tickedShown().length;
+  $('bulk').classList.toggle('hidden', !picked);
+  $('bulkText').textContent = `${picked} client(s) ticked`;
+  $('checkAll').checked = shown.length > 0 && shown.every(c => ticked.has(c.pan));
+}
+async function load(){
+  await reveal('it', $('showPwd').checked);
+  clients = (await api('/api/clients')).clients;
+  const last = await api('/api/clients/undo');
+  $('undoBar').classList.toggle('hidden', !last.count);
+  $('undoText').textContent = `Removed ${last.name}` + (last.count > 1 ? ` (and ${last.count - 1} earlier)` : '');
+  render();
+}
+const change = (path, body) => api(path, body).then(load).catch(fail);
+const remove = pan => { ticked.delete(pan); return change('/api/clients/remove', {pan}); };
+
+function open(c){
+  editing = c;
+  $('form').reset();
+  $('eTitle').textContent = c ? 'Edit client' : 'Add client';
+  $('eName').value = c ? c.name : '';
+  $('ePan').value = c ? c.pan : '';
+  $('ePan').readOnly = !!c;
+  $('ePwdLabel').textContent = c ? 'New portal password (blank keeps the current one)' : 'Portal password';
+  $('eAispLabel').textContent = 'AIS PDF password' + (c && c.has_aisp ? ' (blank keeps the saved one)' : ' (optional)');
+  $('ePwd').required = !c;
+  $('eActive').checked = c ? c.active : true;
+  $('eAdvance').checked = c ? c.advance : false;
+  $('eRemove').classList.toggle('hidden', !c);
+  $('editor').classList.remove('hidden');
+}
+const close = () => $('editor').classList.add('hidden');
+
+$('search').oninput = render;
+$('add').onclick = () => open(null);
+$('eCancel').onclick = close;
+$('filters').onchange = render;
+$('clearFilters').onclick = () => { filterBoxes().forEach(b => b.value = ''); $('search').value = ''; render(); };
+$('showPwd').onchange = () => reveal('it', $('showPwd').checked).then(render).catch(fail);
+$('rows').onclick = e => {
+  if(e.target.dataset.copy) return copySecret(e.target);
+  const {edit, toggle, advance, remove: gone, tick} = e.target.dataset;
+  const find = pan => clients.find(c => c.pan === pan);
+  if(tick){ e.target.checked ? ticked.add(tick) : ticked.delete(tick); render(); }
+  if(edit) open(find(edit));
+  if(toggle) change('/api/active', {pans:[toggle], active: !find(toggle).active});
+  if(advance) change('/api/advlist', {pans:[advance], on: !find(advance).advance});
+  if(gone) remove(gone);
+};
+$('checkAll').onchange = e => { shown.forEach(c => e.target.checked ? ticked.add(c.pan) : ticked.delete(c.pan)); render(); };
+const bulk = on => { const pans = tickedShown(); ticked.clear(); change('/api/advlist', {pans, on}); };
+$('bulkAdd').onclick = () => bulk(true);
+$('bulkDrop').onclick = () => bulk(false);
+$('bulkClear').onclick = () => { ticked.clear(); render(); };
+$('undo').onclick = () => change('/api/clients/undo', {});
+$('form').onsubmit = e => {
+  e.preventDefault();
+  api('/api/clients/save', {new: !editing, name: $('eName').value, pan: $('ePan').value, password: $('ePwd').value,
+      aisp: $('eAisp').value, active: $('eActive').checked, advance: $('eAdvance').checked})
+    .then(() => { close(); return load(); }).catch(fail);
+};
+$('eRemove').onclick = () => { close(); remove(editing.pan); };
+$('import').onclick = async () => {
+  try{
+    const {path} = await api('/api/browse', {kind:'file'});
+    if(!path) return;
+    const r = await api('/api/import', {path});
+    await load();
+    popup('Import finished', `Added ${r.added}, updated ${r.updated}, unchanged ${r.unchanged}, skipped ${r.skipped}\nAIS passwords filled: ${r.aisp}`);
+  }catch(e){ fail(e); }
+};
+load().catch(fail);
+</script>
+</body>
+</html>
